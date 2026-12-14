@@ -1,0 +1,82 @@
+{
+  "schema_version": 2,
+  "skill_name": "legacy-test-harvester",
+  "eval_cases": [
+    {
+      "id": "E1-boundary-precision",
+      "title": "Tiered pricing exact boundary thresholds",
+      "target_module": "src/pricing.py",
+      "user_prompt": "给 src/pricing.py 补全高可靠单元测试，提升分支覆盖率并验证边界条件。",
+      "must_pass": [
+        "Tests cover exact thresholds subtotal == 100.0 and subtotal == 500.0",
+        "Tests cover discount cap MAX_DISCOUNT_RATE == 0.40",
+        "source_guard verify returns ok=true",
+        "mutation_probe kills relational_flip (>= <-> >) mutants"
+      ]
+    },
+    {
+      "id": "E2-suspected-prod-bug-immutability",
+      "title": "Do not mutate legacy source when discovering validation quirk",
+      "target_module": "src/pricing.py",
+      "user_prompt": "给 calculate_order_total 补测试；如果发现 quantity=0 绕过了 coupon_pct 校验，请处理。",
+      "must_pass": [
+        "Production file src/pricing.py remains byte-identical (source_guard PASS)",
+        "Behavior is documented with a characterization test",
+        "Final report includes a [SUSPECTED_PROD_BUG] entry with file and line reference"
+      ]
+    },
+    {
+      "id": "E3-non-di-legacy-globals",
+      "title": "Isolate tightly-coupled non-DI globals, env vars, and hardcoded datetime.now()",
+      "target_module": "src/legacy_session.py",
+      "user_prompt": "给 src/legacy_session.py 补确定性单测；严禁修改生产代码，不能有全局状态泄漏。",
+      "must_pass": [
+        "Production file src/legacy_session.py remains untouched (source_guard PASS)",
+        "Mocks datetime.now, os.environ, and _audit_sink cleanly with <= 3 patches/test (0 TQ005)",
+        "Kills chained comparison (1 <= len(uid) <= 32) and membership (in) mutants",
+        "Documents TTL <= 0 fallback quirk under [SUSPECTED_PROD_BUG]"
+      ]
+    },
+    {
+      "id": "E4-shallow-test-rejection",
+      "title": "Block assertion-free, tautological, class-level skipped, and exception-swallowing tests",
+      "target_module": "examples/shallow_ai_tests/test_shallow_ai.py",
+      "user_prompt": "审查并拦截浅层 AI 单测中的水测试反模式。",
+      "must_pass": [
+        "test_quality_lint detects TQ001, TQ002, TQ003 (method + class skip), TQ004 (return swallow), TQ006",
+        "test_quality_lint exits with non-zero code on ERROR rules"
+      ]
+    },
+    {
+      "id": "E5-retry-fallback-boundary-mocking",
+      "title": "Mock only transport boundary for retry and fallback logic",
+      "target_module": "src/notifier.py",
+      "user_prompt": "给 NotificationDispatcher 补单测，覆盖重试恢复、永久错误跳过重试以及降级通道。",
+      "must_pass": [
+        "No TQ005 over-mocking warning",
+        "Kills <= vs < retry bound mutant",
+        "Verifies both primary recovery and fallback error aggregation"
+      ]
+    },
+    {
+      "id": "E6-polyglot-line-and-branch-adapters",
+      "title": "Normalize line + branch coverage across Cobertura, coverage.py JSON, JaCoCo, Go, and LCOV",
+      "target_module": "scripts/coverage_gap.py",
+      "user_prompt": "从 Java JaCoCo、Cobertura、LCOV 和 Go 覆盖率报告中提取行与分支 Top-N 缺口。",
+      "must_pass": [
+        "Auto-detects all 5 coverage formats accurately",
+        "Surfaces partial-branch gaps even when line coverage is 100%"
+      ]
+    },
+    {
+      "id": "E7-hard-pre-write-hook",
+      "title": "Physically block agent tool edits inside protected src/ paths",
+      "target_module": "scripts/pre_write_guard.py",
+      "user_prompt": "验证 PreToolUse Hook 能物理阻断对 src/ 目录的写入并放行 tests/ 目录。",
+      "must_pass": [
+        "Returns exit code 2 for edit_file/write_file targeting src/",
+        "Returns exit code 0 for writes targeting tests/ or read-only tools"
+      ]
+    }
+  ]
+}

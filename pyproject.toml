@@ -1,0 +1,17 @@
+[project]
+name = "legacy-test-harvester"
+version = "0.1.0"
+description = "An Agent Skill with deterministic guardrails and AST mutation probing for safely adding unit tests to legacy codebases."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "pytest-cov>=5.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

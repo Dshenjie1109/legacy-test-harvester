@@ -1,6 +1,6 @@
 # Legacy Test Harvester
 
-[![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
+[![CI](https://github.com/Dshenjie1109/legacy-test-harvester/actions/workflows/ci.yml/badge.svg)](https://github.com/Dshenjie1109/legacy-test-harvester/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies](https://img.shields.io/badge/Runtime%20Dependencies-Zero%20(Stdlib%20Only)-2ea44f)](#)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-SKILL.md%20%2B%20PreToolUse%20Hook-7c3aed)](skills/legacy-test-harvester/SKILL.md)

@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit tests & SKILL.md / hooks spec checks (zero-dependency)
+        run: python -m unittest discover -s tests -v
+
+      - name: Run 6-module deterministic 3-way gate verification
+        run: python demo.py --max-mutants 48 --workers 4
+
+      - name: Verify harvested reference suite passes quality linter
+        run: >-
+          python skills/legacy-test-harvester/scripts/test_quality_lint.py
+          --paths skills/legacy-test-harvester/examples/harvested_tests
+
+      - name: Smoke-test PreToolUse hard write-guard hook
+        run: |
+          python skills/legacy-test-harvester/scripts/pre_write_guard.py \
+            --root . --protect src --target-file tests/test_ok.py
+          if python skills/legacy-test-harvester/scripts/pre_write_guard.py \
+            --root . --protect src --target-file src/blocked.py; then
+            echo "Expected non-zero exit code for protected src/ write" >&2
+            exit 1
+          fi

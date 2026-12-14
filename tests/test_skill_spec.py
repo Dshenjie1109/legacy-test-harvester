@@ -1,4 +1,4 @@
-"""Validate SKILL.md frontmatter, progressive disclosure budget, scripts, hooks, and links."""
+"""Validate SKILL.md frontmatter, portable paths, progressive disclosure budget, scripts, and hooks."""
 
 import json
 import re
@@ -11,7 +11,7 @@ SKILL_MD = SKILL_DIR / "SKILL.md"
 
 
 class TestSkillSpec(unittest.TestCase):
-    def test_frontmatter_and_line_budget(self) -> None:
+    def test_frontmatter_portable_paths_and_line_budget(self) -> None:
         text = SKILL_MD.read_text(encoding="utf-8")
         lines = text.splitlines()
         self.assertLessEqual(len(lines), 180, "SKILL.md should stay concise for progressive disclosure")
@@ -23,10 +23,14 @@ class TestSkillSpec(unittest.TestCase):
         self.assertRegex(frontmatter, r"(?m)^description:\s*")
         self.assertGreater(len(frontmatter), 80)
 
+        # Ensure SKILL.md uses portable <SKILL_DIR> rather than hardcoded repo-root path
+        self.assertNotIn("python skills/legacy-test-harvester/scripts/", text)
+        self.assertIn("<SKILL_DIR>/scripts/", text)
+
     def test_all_relative_markdown_links_exist(self) -> None:
         text = SKILL_MD.read_text(encoding="utf-8")
         rel_links = re.findall(r"\[[^\]]+\]\((\./[^)]+)\)", text)
-        self.assertGreaterEqual(len(rel_links), 4)
+        self.assertGreaterEqual(len(rel_links), 8)
         for rel in rel_links:
             target = (SKILL_DIR / rel).resolve()
             self.assertTrue(target.exists(), f"Broken relative link in SKILL.md: {rel}")
@@ -46,6 +50,8 @@ class TestSkillSpec(unittest.TestCase):
         parsed = json.loads(hooks_path.read_text(encoding="utf-8"))
         self.assertIn("hooks", parsed)
         self.assertIn("PreToolUse", parsed["hooks"])
+        cmd = parsed["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertNotIn("skills/legacy-test-harvester/scripts/", cmd)
 
 
 if __name__ == "__main__":

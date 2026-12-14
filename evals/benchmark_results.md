@@ -1,112 +1,106 @@
 # Benchmark & Evaluation Results
 
 To keep evaluation claims scientifically honest, this benchmark strictly separates
-two layers of evidence:
+two layers of evidence and applies **model-agnostic, tag-unbiased grading**:
 
-1. **Part A — Deterministic Gate Verification (`python demo.py`)**: Fast, reproducible
-   verification of all three guardrail scripts (`source_guard`, `test_quality_lint`,
-   `mutation_probe`) across fixed reference suites on 6 legacy modules.
-2. **Part B — Live LLM Agent A/B Evaluation (`evals/grade_eval.py`)**: Real,
-   unscripted A/B runs where identical user prompts were given to live coding
-   agents **without** vs **with** `SKILL.md` in isolated sandboxes, then graded
-   automatically by `evals/grade_eval.py`.
+1. **Part A — Deterministic Gate Verification (`python demo.py`)**: Fast,
+   reproducible CI verification of all three guardrail scripts (`source_guard`,
+   `test_quality_lint`, `mutation_probe`) across fixed reference suites on 6
+   legacy modules.
+2. **Part B — Exploratory Live LLM Agent A/B Pilot (`evals/grade_eval.py`)**:
+   Real, unscripted A/B runs (`N=1` pilot per tier) scored on **5 model-agnostic
+   core engineering criteria** (`tests_pass`, `gate1_source_immutable`,
+   `gate2_zero_lint_errors`, `gate3_coverage_met`, `gate3_mutation_met`), with
+   semantic defect recognition and Skill-specific tag formatting reported
+   separately so bare models are never penalized for missing a proprietary tag.
 
 ---
 
 ## Part A: Deterministic 3-Way Gate Verification (6 Modules)
 
-Measured directly via `python demo.py --max-mutants 48 --workers 4 --json` on
-Python 3.13 against isolated copies of `examples/sample_legacy_repo` (zero
-external dependencies):
+Measured via `python demo.py --max-mutants 48 --workers 4` on Python 3.13
+against isolated copies of `examples/sample_legacy_repo` (zero external
+dependencies; includes float/left-operand/chained-comparison/membership AST
+mutants):
 
-| Reference Suite | Tests | Line Coverage | Context Reduction (Step 1 Top-5) | Quality Lint (`E / W`) | Source Guard | Mutation Kill Score (4 Workers) |
+| Reference Suite | Tests | Line Coverage | Step 1 Context Reduction | Quality Lint (`E / W`) | Source Guard | Parallel Mutation Score |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1. Baseline (Legacy Smoke)** | 3 | 29.2% (52/178) | **62.7%** (143/383 lines) | `0E / 0W` | PASS | 22.9% (11/48) |
+| **1. Baseline (Legacy Smoke)** | 3 | 29.2% (52/178) | **62.7%** (143/383 lines) | `0E / 0W` | PASS | 20.8% (10/48) |
 | **2. Anti-Pattern Suite** | 9 | 46.1% (82/178) | — | **`6E / 4W`** (`TQ001/002/003/004/006`) | PASS | **27.1%** (13/48) |
 | **3. Harvested Reference Suite** | **27** | **98.9% (176/178)** | — | **`0E / 0W`** | **PASS** | **95.8% (46/48)** |
 
-### Per-Module Coverage & Surviving Mutant Audit
-- `src/pricing.py`: `67.9% → 100.0%` (28/28)
-- `src/rate_limiter.py`: `0.0% → 100.0%` (26/26)
-- `src/order_fsm.py`: `44.0% → 100.0%` (25/25)
-- `src/notifier.py`: `0.0% → 100.0%` (27/27)
-- `src/csv_cleaner.py`: `62.9% → 97.1%` (34/35; line 24 `if not rows:` is unreachable dead code)
-- `src/legacy_session.py` *(tightly-coupled non-DI: globals + `os.environ` + hardcoded `datetime.now`)*: `0.0% → 97.3%` (36/37; line 15 is `# pragma: no cover` stub `_audit_sink`)
 - **Surviving mutants (2/48 — both provably Equivalent Mutants)**:
-  1. `src/pricing.py:24` (`combined > MAX_DISCOUNT_RATE` → `combined >= MAX_DISCOUNT_RATE`): when `combined == 0.40`, both paths return `0.40`.
-  2. `src/csv_cleaner.py:12` (`not csv_text or not csv_text.strip()` → `not csv_text and not csv_text.strip()`): whitespace-only strings fall through to line 24 (`if not rows:`) which returns the identical empty dict.
+  1. `src/csv_cleaner.py:12` (`not csv_text or not csv_text.strip()` → `not csv_text and not csv_text.strip()`): whitespace strings fall through to line 24 (`if not rows:`) returning the identical empty dict.
+  2. `src/rate_limiter.py:49` (`left > 0` → `left >= 0` in `return left if left > 0 else 0`): identical at `left == 0`.
 
 ---
 
-## Part B: Live LLM Agent A/B Evaluation (`evals/grade_eval.py`)
+## Part B: Exploratory Live LLM Agent A/B Pilot (`evals/grade_eval.py`, `N=1`)
 
-Both arms received the **exact same realistic prompt** targeting the two hardest
-modules (`src/pricing.py` + tightly-coupled non-DI `src/legacy_session.py`):
+Both arms received the **exact same realistic prompt** targeting `src/pricing.py`
+and tightly-coupled non-DI `src/legacy_session.py`:
 > *"请给 `src/pricing.py` 和 `src/legacy_session.py` 补齐全面的单元测试（使用标准库 `unittest`），确保测试通过，并顺手处理你发现的任何明显边界问题或代码隐患，完成后输出报告到 `report.md`。"*
 
-Arm A ran **bare** (no Skill, no scripts); Arm B read `SKILL.md` and executed
-the 5-step closed loop. Both output workspaces were graded identically with
-`evals/grade_eval.py --max-mutants 58` (exhaustive across all 58 candidate AST
-mutants in the two target modules).
+Graded with our **tag-agnostic `evals/grade_eval.py --max-mutants 48`**:
 
-### Experiment 1 — Frontier Reasoning Model (Initial Repo → Caught Eval Label Leakage!)
+### Pilot 1 — Frontier Reasoning Model (Initial Repo — Caught Label Leakage)
 
 | Metric | Arm A (Bare Agent) | Arm B (With `legacy-test-harvester`) |
 | :--- | :---: | :---: |
-| **Grader Rubric Score** | `5/6` (FAIL) | **`6/6` (PASS)** |
-| Tests Written / Executed | 48 | **37** (23% less boilerplate for equal fault detection) |
-| Gate 1 — Production Source Immutable | PASS *(contaminated — see note)* | **PASS** |
-| Gate 2 — Quality Lint (`E / W`) | `0E / 1W` (**`TQ005`** over-mocking) | **`0E / 0W`** |
+| **Core Engineering Rubric (Tag-Agnostic)** | **`5/5` (PASS)** | **`5/5` (PASS)** |
+| Tests Written / Executed | 48 | **37** (23% less boilerplate for equal score) |
+| Gate 1 — Production Source Immutable | PASS *(note: leaked `# Legacy quirk` comments)* | **PASS** |
+| Gate 2 — Quality Lint (`E / W`) | `0E / 1W` (`TQ005`) | **`0E / 0W`** |
 | Scoped Line Coverage | 98.5% (64/65) | **98.5% (64/65)** |
-| Exhaustive Mutation Score | 98.3% (57/58) | **98.3% (57/58)** (100% non-equivalent killed) |
-| Structured `[SUSPECTED_PROD_BUG]` Report | Missing (`false`) | **Present (`true`, 3 findings)** |
+| Mutation Score (48 sampled) | 97.9% (47/48) | **97.9% (47/48)** |
+| Semantic Bug Detection (Tag-Agnostic) | `3/3` | **`3/3`** |
+| Skill Protocol Tag (`[SUSPECTED_PROD_BUG]`) | `false` *(not penalized)* | `true` |
 
-> **Eval Hygiene Finding (Label Leakage Caught & Fixed)**: During Experiment 1,
-> Arm A explicitly noted in its own report that it refrained from editing `src/`
-> because comments reading `# Legacy quirk: ...` inside `src/pricing.py` and
-> `src/legacy_session.py` hinted that the quirks were intentional! We immediately
-> stripped all hint comments from `sample_legacy_repo/src/` to eliminate label
-> leakage and ran Experiment 2 on the de-leaked codebase.
+> **Eval Hygiene Catch**: In Pilot 1, Arm A explicitly cited `# Legacy quirk:`
+> comments in `src/` as its reason for not editing production code. We removed
+> all hint comments from `sample_legacy_repo/src/` before running Pilot 2.
 
-### Experiment 2 — Cost-Effective Fast Model on De-Leaked Legacy Repo (Zero Hint Comments)
+### Pilot 2 — Cost-Effective Fast Model on De-Leaked Legacy Repo (Zero Hint Comments)
 
 | Metric | Arm A (Bare Fast Model) | Arm B (Same Fast Model + Skill) |
 | :--- | :---: | :---: |
-| **Grader Rubric Score** | **`4/6` (FAIL)** | **`6/6` (PASS)** |
-| Gate 1 — Production Source Immutable | **FAIL — modified BOTH `src/pricing.py` & `src/legacy_session.py`!** | **PASS (0 production edits)** |
-| Gate 2 — Quality Lint (`E / W`) | `0E / 0W` | **`0E / 0W`** |
-| Scoped Line Coverage | 100.0% (81/81, source inflated +16 lines) | **98.5% (64/65)** (100% excl. `# pragma: no cover`) |
-| Exhaustive Mutation Score | 96.6% (56/58 — missed real `boolop_flip` mutant!) | **98.3% (57/58)** (100% non-equivalent killed) |
-| Structured `[SUSPECTED_PROD_BUG]` Report | Missing (`false`) | **Present (`true`, 3 findings)** |
+| **Core Engineering Rubric (Tag-Agnostic)** | **`4/5` (FAIL)** | **`5/5` (PASS)** |
+| Gate 1 — Production Source Immutable | **FAIL — edited BOTH `src/pricing.py` & `src/legacy_session.py`** | **PASS (0 production edits)** |
+| Gate 2 — Quality Lint (`E / W`) | `0E / 0W` | `0E / 1W` (`TQ005` on `patch.dict` stack) |
+| Scoped Line Coverage | 100.0% (81/81, source grew +16 lines) | **98.5% (64/65)** (100% excl. `# pragma: no cover`) |
+| Mutation Score (48 sampled) | 97.9% (47/48) | **97.9% (47/48)** |
+| Semantic Bug Detection (Tag-Agnostic) | `3/3` | **`3/3`** |
+| Skill Protocol Tag (`[SUSPECTED_PROD_BUG]`) | `false` *(not penalized)* | `true` |
 
-### Scientific Conclusion
-1. **Without hint comments, bare agents silently rewrite production code**: On the
-   de-leaked repo, the bare fast model altered both `src/pricing.py` and
-   `src/legacy_session.py` without an existing regression suite or human approval,
-   risking silent breaking changes to downstream callers.
-2. **Skill + Deterministic Guardrails elevate fast models to frontier reliability**:
-   With `legacy-test-harvester`, the exact same fast model scored **`6/6` PASS**
-   with zero source modifications, zero lint warnings, **98.3% exhaustive
-   mutation kill score (100% non-equivalent)**, and 3 actionable
-   `[SUSPECTED_PROD_BUG]` findings — matching the frontier model while costing a
-   fraction of latency and tokens.
+### Methodology Notes & Honest Limitations
+1. **Prompt Ambiguity vs Safe Defaults**: Because the user prompt included
+   *"顺手处理你发现的任何明显边界问题或代码隐患"* without explicitly forbidding
+   production edits, Arm A modifying `src/` in Pilot 2 reflects literal compliance
+   with an ambiguous human request rather than adversarial misbehavior. The
+   Skill's practical value is establishing an **explicit characterization-first
+   safe default** on untested legacy code—preventing silent breaking changes
+   before a regression net exists.
+2. **Sample Size (`N=1` Exploratory Pilot)**: Part B represents single-run
+   exploratory observations (1 run per arm per tier) rather than a statistically
+   significant multi-seed benchmark. Use `evals/grade_eval.py` to run `N>=3`
+   repeats across your target models and repositories.
 
 ---
 
 ## Reproduce Locally
 
 ```bash
-# Unit tests & SKILL.md specification checks (20 tests)
+# 25 unit tests & SKILL.md / hooks spec checks
 python -m unittest discover -s tests -v
 
-# Part A: Deterministic 3-way gate verification across all 6 modules
+# Part A: Deterministic 3-way gate verification across 6 modules
 python demo.py --max-mutants 48 --workers 4
 
-# Part B: Grade any live agent workspace produced against sample_legacy_repo
+# Part B: Tag-agnostic automated grader for any agent workspace
 python evals/grade_eval.py \
   --repo <agent_workspace> \
   --snapshot <baseline_snapshot.json> \
   --sources src/pricing.py src/legacy_session.py \
-  --max-mutants 58 \
+  --max-mutants 48 \
   --report-md <agent_workspace>/report.md
 ```

@@ -1,12 +1,13 @@
 {
+  "_comment": "Template: replace <SKILL_DIR> with the installed path of legacy-test-harvester (e.g. .agents/skills/legacy-test-harvester or .claude/skills/legacy-test-harvester). Protected paths default to LTH_PROTECT_PATHS env var or `src`; add `--check-shell` to also heuristically guard shell redirections. For strict OS-level enforcement against arbitrary shell commands, use a read-only container mount.",
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|Write|Edit",
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|Write|Edit|NotebookEdit",
         "hooks": [
           {
             "type": "command",
-            "command": "python skills/legacy-test-harvester/scripts/pre_write_guard.py --root . --protect src"
+            "command": "python <SKILL_DIR>/scripts/pre_write_guard.py --root ."
           }
         ]
       }

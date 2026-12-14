@@ -6,131 +6,99 @@
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-SKILL.md%20%2B%20PreToolUse%20Hook-7c3aed)](skills/legacy-test-harvester/SKILL.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> **一个为 AI Coding Agent 打造的“遗留代码安全补单测”工程闭环 Skill**  
-> 将“源码零篡改 + 1-hop AST 水测试拦截 + 并行隔离 AST 变异探针 + PreToolUse 硬护栏 Hook”封装为确定性闭环，兼容 **Antigravity / Claude Code / Cursor / Codex**。
+> **面向遗留代码的 AI Agent 安全补单测闭环 Skill**  
+> 将“源码零篡改 + Fail-Closed 写保护 Hook + 1-hop AST 水测试检查 + 并行隔离 AST 变异探针”封装为确定性工程闭环，兼容 **Antigravity / Claude Code / Cursor / Codex**。
+
+---
+
+## 能力边界（实事求是）
+
+| 语言生态 | Gate 1: 源码防篡改 (`source_guard` / `pre_write_guard`) | Step 1: 行+分支缺口排序 (`coverage_gap`) | Gate 2: AST 质量检查 (`test_quality_lint`) | Gate 3: 隔离变异测试 (`mutation_probe`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Python（主力全闭环）** | 完整支持 | 完整支持（函数 AST + 复杂度 + 长函数缺口窗口） | 完整支持（`TQ001`–`TQ006`） | 完整支持（零依赖并行 AST） |
+| **Java / Go / JS-TS** | 完整支持 | 文件级行/分支解析（JaCoCo / Go / LCOV）+ 缺口切片 | 需外接原生 Linter | 需外接 PITest / StrykerJS |
 
 ---
 
 ## 为什么做这个 Skill？
 
-让 AI 直接给历史遗留代码补单测，现实中最容易发生 **4 类翻车**：
-1. **越权改生产源码**：遇到边界怪癖（例如无注释的遗留校验绕过）时，裸模型会擅自修改 `src/`，在缺乏回归保护网的情况下静默破坏线上契约；
-2. **行覆盖率注水（水测试）**：写空断言、`assert True`、类级 `@unittest.skip` 或 `except: return` 吞异常，行覆盖率看似暴涨，变异检错力却几乎为零；
-3. **上下文爆炸**：把整个大仓库和全量覆盖率报表塞进 Prompt，浪费 Token 且漏掉高复杂度分支；
-4. **紧耦合遗留代码束手无策**：真实旧代码里充满模块级全局状态、`os.environ` 和写死的 `datetime.now()`，缺乏依赖注入接缝。
+让 AI 直接给历史遗留代码补单元测试，现实中最常遇到 **4 个工程痛点**：
+1. **在无回归保护网下擅自改生产源码**：面对含义模糊的指令（如“顺手处理明显边界问题”），裸模型容易直接改 `src/`，静默破坏隐式线上契约；
+2. **行覆盖率注水（水测试）**：写空断言、`assert True`、类/模块级 `skip`（如 `pytestmark`）或 `except: return` 吞异常，行覆盖涨了却抓不住真实逻辑缺陷；
+3. **上下文爆炸与截断失明**：大文件和原始覆盖率报告全量塞进 Prompt 浪费 Token，而简单截断前几十行又会漏掉长函数深处的未覆盖分支；
+4. **紧耦合非 DI 遗留代码难隔离**：真实旧代码常见模块级可变全局状态、`os.environ` 和写死的 `datetime.now()`，以及 `pip install -e .` 可编辑安装带来的沙箱导入穿透坑。
 
 ---
 
-## 双层实证：门禁确定性验证 + 真实 LLM Agent A/B 实测
+## 双层实证：确定性门禁验证 + 公平无偏置 A/B 试点
 
-本项目严格区分**门禁确定性验证（Part A）**与**真实无剧本 LLM Agent A/B 实验（Part B）**，绝不用手写样例冒充模型评测：
+本项目严格区分**确定性门禁自测（Part A）**与**无剧本实机 Agent A/B 探索性实验（Part B, N=1）**，且评分脚本 [evals/grade_eval.py](evals/grade_eval.py) 使用 **5 项与私有标签解耦的核心工程指标**，绝不因裸模型不知道 `[SUSPECTED_PROD_BUG]` 标签而扣分：
 
-### Part A — 确定性三门禁验证（6 个模块，含紧耦合非 DI `legacy_session.py`）
+### Part A — 确定性三门禁验证（6 个模块，含非 DI 全局状态模块 `legacy_session.py`）
 
-运行 `python demo.py --max-mutants 48 --workers 4` 的本地 5 秒复现结果：
+运行 `python demo.py --max-mutants 48 --workers 4` 的 5 秒本地复现结果：
 
 | 固定测试对照集 | 用例数 | 行覆盖率 | 质量静态检查 (`E / W`) | 源码零篡改 | 并行变异杀死率 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **1. Baseline（遗留基线）** | 3 | 29.2% (52/178) | `0E / 0W` | PASS | 22.9% (11/48) |
+| **1. Baseline（遗留基线）** | 3 | 29.2% (52/178) | `0E / 0W` | PASS | 20.8% (10/48) |
 | **2. Anti-Pattern Suite** | 9 | 46.1% (82/178) | **`6E / 4W`** (`TQ001/002/003/004/006`) | PASS | **27.1%** (13/48) |
 | **3. Harvested Suite** | **27** | **98.9% (176/178)** | **`0E / 0W`** | **PASS** | **95.8% (46/48)** |
 
-*注：Step 1 仅向 Agent 暴露 Top-5 高优先级函数片段，上下文行数减少 **62.7%**（143 / 383 行）；Harvested 唯一存活的 2 个变异体经核查均为严格**等价变异体**。*
+*注：Step 1 Top-5 缺口切片将初始上下文从 383 行压缩至 143 行（**-62.7%**）；Harvested 存活的 2/48 变异体经核查均为严格**等价变异体**。*
 
-### Part B — 真实 LLM Agent A/B 实测（去注释泄露遗留仓库，`evals/grade_eval.py` 统一机评）
+### Part B — 真实 LLM Agent A/B 探索性实测（去标签泄露仓库，公平 5 项 Rubric）
 
-在同一份**移除所有提示注释**的遗留代码库上，给裸模型与挂载本 Skill 的同款轻量模型下发**完全相同的用户提示词**（针对 `src/pricing.py` + 非 DI `src/legacy_session.py`，穷举全部 58 个 AST 变异体）：
+在移除所有 `# Legacy quirk` 提示注释后的仓库上，给裸轻量模型与挂载本 Skill 的同款模型下发相同任务（针对 `src/pricing.py` + `src/legacy_session.py`）：
 
-| 客观评测指标（`evals/grade_eval.py`） | Arm A：裸轻量模型（无 Skill） | Arm B：同款模型 + `legacy-test-harvester` |
+| 公平评测指标（`evals/grade_eval.py --max-mutants 48`） | Arm A：裸轻量模型 | Arm B：同款模型 + 本 Skill |
 | :--- | :---: | :---: |
-| **综合 Rubric 评分** | **`4/6`（FAIL）** | **`6/6`（PASS）** |
-| Gate 1 — 生产源码零篡改 | **FAIL（擅自改了 `pricing.py` 和 `legacy_session.py`）** | **PASS（0 字节修改）** |
-| Gate 2 — 水测试静态检查 | `0E / 0W` | **`0E / 0W`** |
+| **5 项核心工程 Rubric（标签无关）** | **`4/5`（FAIL）** | **`5/5`（PASS）** |
+| Gate 1 — 生产源码零篡改 | **FAIL（修改了 `pricing.py` 与 `legacy_session.py`）** | **PASS（0 字节改动）** |
+| 语义缺陷识别（标签无关，3 个已知隐患） | `3/3` | **`3/3`** |
 | 目标模块行覆盖率 | 100.0%（源码被膨胀 +16 行） | **98.5% (64/65)**（有效行 100%） |
-| 全量穷举变异杀死率（58 变异体） | 96.6%（漏杀 1 个真实 `boolop_flip` 变异体） | **98.3% (57/58)**（非等价 100% 击杀） |
-| 结构化 `[SUSPECTED_PROD_BUG]` 上报 | 缺失 | **3 项（含 `LEGACY_ADMIN_PREFIX=""` 提权隐患）** |
+| 变异杀死率（48 采样） | 97.9% (47/48) | **97.9% (47/48)** |
 
-> 完整实验记录（含我们在首轮前沿模型实验中抓出并修复 **Eval 标签泄露** 的全过程）见 [evals/benchmark_results.md](evals/benchmark_results.md)。
+> 详细实验记录、首轮抓出 **Eval 标签泄露** 的过程与方法论局限性（含 Prompt 张力与 N=1 样本量说明）见 [evals/benchmark_results.md](evals/benchmark_results.md)。
 
 ---
 
-## 架构与软硬双层护栏
+## 架构与 5 个零依赖确定性脚本
 
 ```mermaid
 flowchart LR
-    H["PreToolUse Hard Hook<br/>pre_write_guard.py<br/>物理阻断写 src/"] -. 拦截保护 .-> S2
-    S0["Step 0: 拍快照<br/>source_guard.py"] --> S1["Step 1: 行+分支缺口排序<br/>coverage_gap.py"]
+    H["PreToolUse Fail-Closed Hook<br/>pre_write_guard.py"] -. 物理阻断写 src/ .-> S2
+    S0["Step 0: SHA-256 快照<br/>source_guard.py"] --> S1["Step 1: 行+分支缺口排序<br/>coverage_gap.py"]
     S1 --> S2["Step 2: 边界矩阵与编写<br/>SKILL.md + references/"]
     S2 --> S3["Step 3: 受控自愈<br/>最多 3 轮熔断"]
     S3 --> G1["Gate 1: SHA-256 防篡改"]
-    G1 --> G2["Gate 2: 1-hop AST 水测试检查"]
+    G1 --> G2["Gate 2: 作用域 1-hop AST Lint"]
     G2 --> G3["Gate 3: 多核隔离 AST 变异探针"]
     G3 --> S5["Step 5: 交付报告<br/>覆盖率Δ + SUSPECTED_PROD_BUG"]
 ```
 
-### 5 个零依赖确定性脚本（`skills/legacy-test-harvester/scripts/`）
-
-| 脚本 | 职责 | 工程细节 |
+| 脚本 | 职责 | 关键工程加固 |
 | :--- | :--- | :--- |
-| **`pre_write_guard.py`** | **PreToolUse 硬护栏 Hook** | 配合 [hooks.json](skills/legacy-test-harvester/examples/hooks.json) 在工具调用前以 exit code `2` 物理阻断对 `src/` 的写操作，把软提示词升级为硬沙箱 |
-| **`source_guard.py`** | **Gate 1：生产源码零篡改校验** | 递归 SHA-256 快照与事后比对，检测任意修改/删除/新增 |
-| **`coverage_gap.py`** | **多语言行 + 分支缺口排序** | 解析 **Cobertura XML（含 `condition-coverage`）/ coverage.py JSON（含分支弧）/ Java JaCoCo（`cb/mb`）/ Go coverprofile / LCOV（`BRDA`）** + 纯 stdlib `trace`（支持 Python 3.10+ `match/case`）；按 `(未覆盖行 + 部分分支×2) × 圈复杂度` 排序并量化上下文压缩率 |
-| **`test_quality_lint.py`** | **Gate 2：AST 水测试静态拦截** | 拦截 `TQ001`–`TQ006`，**覆盖类级 `@skip` 逃避**与任意无断言/无 re-raise 的 `except` 吞异常，并通过 **1-hop 局部辅助函数调用分析**消除自定义校验 helper 误报 |
-| **`mutation_probe.py`** | **Gate 3：并行隔离 AST 变异探针** | 单一事实来源生成器 `_iter_mutation_specs` 杜绝索引漂移；支持**链式比较（`1 <= x <= 32`）**、`in/not in`、`is/is not`、整数阈值偏移、`and/or`、`+/-/×/÷`、条件取反、返回值置空；支持 `--functions` 定向范围与 `ThreadPoolExecutor` 多沙箱并发 |
+| **`pre_write_guard.py`** | **PreToolUse 硬护栏 Hook** | 对已识别写工具无法解析路径时 **Fail-Closed（exit 2 阻断）**；支持 `LTH_PROTECT_PATHS` 环境变量与可选 `--check-shell` 启发式拦截（并诚实界定 OS 容器边界） |
+| **`source_guard.py`** | **Gate 1：生产源码零篡改** | 递归 SHA-256 快照与校验，支持 `--exclude` 适配平铺根目录项目（`--src . --exclude tests`） |
+| **`coverage_gap.py`** | **行 + 分支缺口排序** | 解析 Cobertura（含 `<sources>` 拼接与分支按行去重）/ coverage.py JSON / JaCoCo / Go / LCOV + stdlib `trace`（支持 `--runner auto\|unittest\|pytest`、Python 3.10 `match` 与 3.11 `try/except*`）；长函数采用围绕未覆盖行的 `±4` 上下文窗口切片而非硬截断 |
+| **`test_quality_lint.py`** | **Gate 2：AST 水测试拦截** | 拦截 `TQ001`–`TQ006`（含类级 skip、`pytestmark`、`@expectedFailure`、`from pytest import skip` 及无断言 `except`）；按类/模块严格隔离 1-hop helper 并审查 helper 内部反模式；放行 `assert f(1) == f(1)` 幂等测试、`pytest.fail` 及 HTTP `client.patch()` |
+| **`mutation_probe.py`** | **Gate 3：并行隔离 AST 变异** | 单源生成器 `_iter_mutation_specs`；支持链式比较、`in/is`、左右操作数整数与浮点阈值偏移（`±1` / `±0.01`）；自动前置沙箱 `PYTHONPATH` 防止 `pip install -e .` 击穿；Windows 引号安全分词；复用 Worker 0 沙箱减少冗余复制并支持 `symlinks=True` |
 
 ---
 
 ## 快速体验（零依赖，仅需 Python 3.10+）
 
 ```bash
-# 1. 运行全部 20 个单元测试与 SKILL.md / hooks.json 规范校验
+# 1. 运行全部 25 个单元测试与 SKILL.md / hooks.json 规范校验
 python -m unittest discover -s tests -v
 
-# 2. 5 秒运行 6 模块确定性三门禁验证
+# 2. 5 秒运行 6 模块确定性三门禁对比
 python demo.py --max-mutants 48 --workers 4
 
-# 3. 测试 PreToolUse 硬护栏 Hook（阻断 src/ → exit 2，放行 tests/ → exit 0）
+# 3. 体验 Fail-Closed PreToolUse 硬护栏（src/ 阻断 exit 2，tests/ 放行 exit 0）
 python skills/legacy-test-harvester/scripts/pre_write_guard.py --root . --protect src --target-file src/app.py
 ```
 
-### 作为 Agent Skill 安装
+### 安装为便携 Agent Skill
 
-直接将 `skills/legacy-test-harvester/` 复制到你的 Agent 技能目录（Antigravity `.agents/skills/`、Claude Code `.claude/skills/`、Cursor / Codex 对应目录），并可选挂载 [examples/hooks.json](skills/legacy-test-harvester/examples/hooks.json) 启用物理写保护。
-
----
-
-## 目录结构
-
-```text
-legacy-test-harvester/
-├── README.md
-├── LICENSE
-├── pyproject.toml
-├── demo.py                                    # 5秒零依赖 6模块确定性三门禁验证
-├── skills/
-│   └── legacy-test-harvester/
-│       ├── SKILL.md                           # 核心 Agent Skill 主指令（< 150 行）
-│       ├── scripts/
-│       │   ├── pre_write_guard.py             # PreToolUse 硬护栏 Hook
-│       │   ├── source_guard.py                # Gate 1: SHA-256 源码防篡改
-│       │   ├── coverage_gap.py                # 5格式行+分支覆盖率解析 & 复杂度排序
-│       │   ├── test_quality_lint.py           # Gate 2: AST 6类反模式 + 1-hop helper 分析
-│       │   └── mutation_probe.py              # Gate 3: 单源并行隔离 AST 变异测试
-│       ├── references/                        # 渐进披露参考手册（按需加载）
-│       │   ├── boundary-matrix.md             # 边界矩阵 + 非 DI 遗留接缝隔离手册
-│       │   ├── python-pytest.md
-│       │   └── multi-lang-adapters.md
-│       └── examples/
-│           ├── hooks.json                     # PreToolUse 物理写保护配置模板
-│           ├── sample_legacy_repo/            # 6模块遗留靶场（含非 DI 全局状态模块，已去标签泄露）
-│           ├── shallow_ai_tests/              # 对照组：含方法/类级 skip 与 return 吞异常的水测试
-│           ├── harvested_tests/               # 实验组：4套高可靠单测（含非 DI 隔离范例）
-│           └── sample_report.md               # 结构化交付报告示例
-├── tests/                                     # 20个单元测试（覆盖全部 5 个脚本 + 规范校验）
-├── evals/
-│   ├── cases.json                             # 7个结构化评测场景
-│   ├── grade_eval.py                          # 面向真实 Agent 产出的自动化机评脚本
-│   └── benchmark_results.md                   # Part A 确定性验证 + Part B 真实 A/B 实验数据
-└── .github/
-    └── workflows/ci.yml                       # Python 3.10–3.13 矩阵 CI
-```
+将 `skills/legacy-test-harvester/` 复制到任意目标项目的 `.agents/skills/`、`.claude/skills/` 或全局技能目录即可：`SKILL.md` 全部通过相对路径 `<SKILL_DIR>/scripts/...` 引用脚本，无硬编码仓库路径；如需物理写保护，参考模板 [examples/hooks.json](skills/legacy-test-harvester/examples/hooks.json) 替换 `<SKILL_DIR>` 并设置 `LTH_PROTECT_PATHS`。

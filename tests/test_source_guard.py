@@ -1,6 +1,7 @@
-"""Unit tests for `scripts/source_guard.py`."""
+"""Unit tests for `scripts/source_guard.py` (including flat-repo `--exclude`)."""
 
 import importlib.util
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,9 +16,10 @@ SCRIPT_PATH = (
 
 
 def _load_module():
-    spec = importlib.util.spec_from_file_location("source_guard", SCRIPT_PATH)
+    spec = importlib.util.spec_from_file_location("lth_script_source_guard", SCRIPT_PATH)
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
+    sys.modules["lth_script_source_guard"] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -35,7 +37,6 @@ class TestSourceGuard(unittest.TestCase):
             snap = root / "snap.json"
 
             source_guard.create_snapshot(root, ["src"], snap)
-            # Adding test files must NOT trip source_guard
             (root / "tests" / "test_app.py").write_text("assert True\n", encoding="utf-8")
 
             res = source_guard.verify_snapshot(root, snap)
@@ -44,6 +45,28 @@ class TestSourceGuard(unittest.TestCase):
             self.assertEqual(res["modified"], [])
             self.assertEqual(res["deleted"], [])
             self.assertEqual(res["added"], [])
+
+    def test_flat_root_with_exclude_patterns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "tests").mkdir()
+            snap = root / ".lth_snapshot.json"
+
+            # Guard entire flat root `.` while excluding `tests` and markdown files
+            source_guard.create_snapshot(root, ["."], snap, exclude_patterns=["tests", "*.md"])
+            (root / "tests" / "test_new.py").write_text("assert 1 == 1\n", encoding="utf-8")
+            (root / "report.md").write_text("# Report\n", encoding="utf-8")
+
+            res = source_guard.verify_snapshot(root, snap)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["checked_files"], 1)
+
+            # Mutating flat root production file must still be caught
+            (root / "app.py").write_text("x = 2\n", encoding="utf-8")
+            res2 = source_guard.verify_snapshot(root, snap)
+            self.assertFalse(res2["ok"])
+            self.assertEqual(res2["modified"], ["app.py"])
 
     def test_detects_modified_deleted_and_added_production_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

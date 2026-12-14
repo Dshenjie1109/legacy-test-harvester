@@ -12,7 +12,7 @@
 | Step 1 Context Compression (Top-5) | 143 / 383 lines | — | **-62.7% lines** | PASS |
 | Quality Lint (`test_quality_lint.py`) | 0E / 0W | 0E / 0W | 0 | **Gate 2 PASS** |
 | Source Immutability (`source_guard.py`) | 7 files hashed | 0 modified/deleted/added | 0 | **Gate 1 PASS** |
-| Parallel Mutation Score (`mutation_probe.py`) | 22.9% (11/48) | 95.8% (46/48) | +72.9% | **Gate 3 PASS** |
+| Parallel Mutation Score (`mutation_probe.py`) | 20.8% (10/48) | 95.8% (46/48) | +75.0% | **Gate 3 PASS** |
 
 ## 2. Added Test Suites & Isolation Seams
 
@@ -23,8 +23,8 @@
 
 ## 3. Surviving Mutants & Unreachable Lines (Honest Audit)
 
-- **Equivalent Mutant 1**: `src/pricing.py:24` (`combined > MAX_DISCOUNT_RATE` → `combined >= MAX_DISCOUNT_RATE`) — returns `0.40` either way at boundary `0.40`.
-- **Equivalent Mutant 2**: `src/csv_cleaner.py:12` (`not csv_text or not csv_text.strip()` → `not csv_text and not csv_text.strip()`) — whitespace input falls through to line 24 (`if not rows:`) returning the identical dict.
+- **Equivalent Mutant 1**: `src/csv_cleaner.py:12` (`not csv_text or not csv_text.strip()` → `not csv_text and not csv_text.strip()`) — whitespace input falls through to line 24 (`if not rows:`) returning the identical empty dict.
+- **Equivalent Mutant 2**: `src/rate_limiter.py:49` (`left > 0` → `left >= 0` in `return left if left > 0 else 0`) — returns `0` either way when `left == 0`.
 - **Uncovered Lines (2/178)**: `src/csv_cleaner.py:24` (unreachable dead code) and `src/legacy_session.py:15` (`# pragma: no cover` stub `_audit_sink`).
 
 ## 4. Suspected Production Bugs (`[SUSPECTED_PROD_BUG]`) — Not Modified

@@ -2,15 +2,16 @@
 """Multi-format line + branch coverage gap analyzer and prioritizer (zero dependencies).
 
 Normalizes 5 industry coverage formats into one unified JSON schema:
-  - cobertura      (pytest-cov / coverage.py XML — line + condition-coverage branch parsing)
+  - cobertura      (pytest-cov / coverage.py XML — `<sources>` resolution + deduplicated branch parsing)
   - coverage-json  (coverage.py JSON — line + executed/missing branch arcs)
   - jacoco         (Java Maven/Gradle JaCoCo XML — line ci/mi + branch cb/mb)
   - go             (Go `go test -coverprofile`)
   - lcov           (JS/TS Vitest/Jest/c8/NYC & C/C++ lcov.info — DA + BRDA branch parsing)
 
 Also provides zero-dependency `--collect` mode using Python's stdlib `trace` +
-`ast` (including Python 3.10+ `match/case`) and reports context-compression
-savings (`context_reduction`) achieved by Top-N snippet extraction.
+`ast` (supporting Python 3.10+ `match/case` and 3.11+ `try ... except*`, plus
+optional `--runner pytest`), smart gap-centered context slicing for long
+functions, nested classes, module-level gap capture, and full parameter signatures.
 """
 
 from __future__ import annotations
@@ -32,9 +33,34 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 class FileCoverage:
     covered_lines: Set[int] = field(default_factory=set)
     missed_lines: Set[int] = field(default_factory=set)
-    covered_branches: int = 0
-    missed_branches: int = 0
+    # Per-line branch tracking: line -> (covered_branches, total_branches) to prevent duplicate <class> double-counting
+    branch_by_line: Dict[int, Tuple[int, int]] = field(default_factory=dict)
+    extra_covered_branches: int = 0
+    extra_missed_branches: int = 0
     partial_branch_lines: Set[int] = field(default_factory=set)
+
+    @property
+    def covered_branches(self) -> int:
+        return sum(c for c, _ in self.branch_by_line.values()) + self.extra_covered_branches
+
+    @property
+    def missed_branches(self) -> int:
+        return sum(max(0, t - c) for c, t in self.branch_by_line.values()) + self.extra_missed_branches
+
+    def record_line_branches(self, lineno: int, covered: int, total: int) -> None:
+        if total <= 0:
+            return
+        prev = self.branch_by_line.get(lineno)
+        if prev is None:
+            self.branch_by_line[lineno] = (covered, total)
+        else:
+            # Merge conservatively if same file/line appears under multiple <class> entries
+            self.branch_by_line[lineno] = (max(prev[0], covered), max(prev[1], total))
+        cur_c, cur_t = self.branch_by_line[lineno]
+        if cur_t - cur_c > 0:
+            self.partial_branch_lines.add(lineno)
+        else:
+            self.partial_branch_lines.discard(lineno)
 
 
 FileCovMap = Dict[str, FileCoverage]
@@ -71,6 +97,52 @@ def _normalize_path(raw: str, root: Optional[Path]) -> str:
     return p
 
 
+def _resolve_cobertura_filename(filename: str, sources: Sequence[str], root: Optional[Path]) -> str:
+    """Resolve Cobertura `filename` using `<sources><source>` entries when present."""
+    if root is None:
+        if sources:
+            first_src = sources[0].replace("\\", "/").rstrip("/")
+            if first_src and not filename.replace("\\", "/").startswith(first_src + "/"):
+                base_name = Path(first_src).name
+                if base_name and not filename.replace("\\", "/").startswith(base_name + "/"):
+                    return f"{base_name}/{filename.replace('\\', '/')}"
+        return filename.replace("\\", "/")
+
+    root_res = root.resolve()
+    direct = root_res / filename
+    if direct.exists():
+        return direct.resolve().relative_to(root_res).as_posix()
+
+    for src in sources:
+        src_clean = src.strip()
+        if not src_clean:
+            continue
+        src_path = Path(src_clean)
+        candidates: List[Path] = []
+        if src_path.is_absolute():
+            candidates.append(src_path / filename)
+            # Also try matching last path segment (e.g. `<source>/abs/repo/src</source>` + `m.py`)
+            candidates.append(root_res / src_path.name / filename)
+        else:
+            candidates.append(root_res / src_path / filename)
+
+        for cand in candidates:
+            if cand.exists():
+                try:
+                    return cand.resolve().relative_to(root_res).as_posix()
+                except ValueError:
+                    pass
+
+    # Fallback: join relative source prefix if non-absolute
+    for src in sources:
+        src_clean = src.strip().replace("\\", "/").rstrip("/")
+        if src_clean and not Path(src_clean).is_absolute():
+            joined = f"{src_clean}/{filename.replace('\\', '/')}"
+            return _normalize_path(joined, root)
+
+    return _normalize_path(filename, root)
+
+
 def detect_format(report_path: Path) -> str:
     text = report_path.read_text(encoding="utf-8", errors="replace")
     stripped = text.lstrip()
@@ -90,6 +162,7 @@ def detect_format(report_path: Path) -> str:
 def parse_cobertura(report_path: Path, root: Optional[Path]) -> FileCovMap:
     tree = ET.parse(report_path)
     elem_root = tree.getroot()
+    sources = [(el.text or "").strip() for el in elem_root.findall("./sources/source") if (el.text or "").strip()]
     data: FileCovMap = {}
     branch_re = re.compile(r"\((\d+)/(\d+)\)")
 
@@ -97,7 +170,7 @@ def parse_cobertura(report_path: Path, root: Optional[Path]) -> FileCovMap:
         filename = cls.attrib.get("filename")
         if not filename:
             continue
-        key = _normalize_path(filename, root)
+        key = _resolve_cobertura_filename(filename, sources, root)
         fc = data.setdefault(key, FileCoverage())
         for line in cls.findall("./lines/line"):
             ln = int(line.attrib["number"])
@@ -108,17 +181,12 @@ def parse_cobertura(report_path: Path, root: Optional[Path]) -> FileCovMap:
             elif ln not in fc.covered_lines:
                 fc.missed_lines.add(ln)
 
-            # Parse branch coverage attributes: branch="true" condition-coverage="50% (1/2)"
             if line.attrib.get("branch", "").lower() == "true":
                 cond = line.attrib.get("condition-coverage", "")
                 m = branch_re.search(cond)
                 if m:
                     covered_b, total_b = int(m.group(1)), int(m.group(2))
-                    missed_b = max(0, total_b - covered_b)
-                    fc.covered_branches += covered_b
-                    fc.missed_branches += missed_b
-                    if missed_b > 0:
-                        fc.partial_branch_lines.add(ln)
+                    fc.record_line_branches(ln, covered_b, total_b)
     return data
 
 
@@ -134,8 +202,8 @@ def parse_coverage_json(report_path: Path, root: Optional[Path]) -> FileCovMap:
 
         exec_branches = info.get("executed_branches", [])
         miss_branches = info.get("missing_branches", [])
-        fc.covered_branches = len(exec_branches)
-        fc.missed_branches = len(miss_branches)
+        fc.extra_covered_branches = len(exec_branches)
+        fc.extra_missed_branches = len(miss_branches)
         for arc in miss_branches:
             if isinstance(arc, (list, tuple)) and arc and isinstance(arc[0], int) and arc[0] > 0:
                 fc.partial_branch_lines.add(arc[0])
@@ -166,10 +234,7 @@ def parse_jacoco(report_path: Path, root: Optional[Path]) -> FileCovMap:
                 elif mi > 0 and ln not in fc.covered_lines:
                     fc.missed_lines.add(ln)
                 if cb + mb > 0:
-                    fc.covered_branches += cb
-                    fc.missed_branches += mb
-                    if mb > 0:
-                        fc.partial_branch_lines.add(ln)
+                    fc.record_line_branches(ln, cb, cb + mb)
     return data
 
 
@@ -199,11 +264,14 @@ def parse_go_coverprofile(report_path: Path, root: Optional[Path]) -> FileCovMap
 def parse_lcov(report_path: Path, root: Optional[Path]) -> FileCovMap:
     data: FileCovMap = {}
     current_key: Optional[str] = None
+    brda_by_file: Dict[str, Dict[int, List[int]]] = {}
+
     for raw_line in report_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw_line.strip()
         if line.startswith("SF:"):
             current_key = _normalize_path(line[3:], root)
             data.setdefault(current_key, FileCoverage())
+            brda_by_file.setdefault(current_key, {})
         elif line.startswith("DA:") and current_key is not None:
             parts = line[3:].split(",")
             if len(parts) >= 2:
@@ -216,20 +284,21 @@ def parse_lcov(report_path: Path, root: Optional[Path]) -> FileCovMap:
                 elif ln not in fc.covered_lines:
                     fc.missed_lines.add(ln)
         elif line.startswith("BRDA:") and current_key is not None:
-            # BRDA:<line>,<block>,<branch>,<taken> ('-' means never executed)
             parts = line[5:].split(",")
             if len(parts) >= 4:
                 ln = int(parts[0])
                 taken_raw = parts[3].strip()
                 taken = 0 if taken_raw == "-" else int(taken_raw)
-                fc = data[current_key]
-                if taken > 0:
-                    fc.covered_branches += 1
-                else:
-                    fc.missed_branches += 1
-                    fc.partial_branch_lines.add(ln)
+                brda_by_file[current_key].setdefault(ln, []).append(taken)
         elif line == "end_of_record":
             current_key = None
+
+    for key, line_map in brda_by_file.items():
+        fc = data[key]
+        for ln, takens in line_map.items():
+            covered_b = sum(1 for t in takens if t > 0)
+            fc.record_line_branches(ln, covered_b, len(takens))
+
     return data
 
 
@@ -242,11 +311,13 @@ def _is_docstring_stmt(stmt: ast.stmt) -> bool:
 
 
 def _collect_executable_lines(py_path: Path) -> Set[int]:
-    """Return executable statement line numbers inside a Python source file (3.10+ match supported)."""
+    """Return executable statement lines (supports Python 3.10+ match and 3.11+ try/except*)."""
     source = py_path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(py_path))
     lines: Set[int] = set()
     match_cls = getattr(ast, "Match", None)
+    trystar_cls = getattr(ast, "TryStar", None)
+    try_types: Tuple[type, ...] = (ast.Try, trystar_cls) if trystar_cls is not None else (ast.Try,)
 
     def visit_block(stmts: Sequence[ast.stmt], is_body_start: bool = False) -> None:
         for idx, stmt in enumerate(stmts):
@@ -275,7 +346,7 @@ def _collect_executable_lines(py_path: Path) -> Set[int]:
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 lines.add(stmt.lineno)
                 visit_block(stmt.body)
-            elif isinstance(stmt, ast.Try):
+            elif isinstance(stmt, try_types):
                 visit_block(stmt.body)
                 for handler in stmt.handlers:
                     if handler.lineno:
@@ -294,46 +365,61 @@ def _collect_executable_lines(py_path: Path) -> Set[int]:
     return lines
 
 
-def collect_stdlib_coverage(root: Path, src_dir: str, test_dir: str) -> Tuple[FileCovMap, Dict[str, Any]]:
-    """Run unittest under stdlib `trace.Trace` in an isolated subprocess."""
+def collect_stdlib_coverage(
+    root: Path,
+    src_dir: str,
+    test_dir: str,
+    runner: str = "auto",
+) -> Tuple[FileCovMap, Dict[str, Any]]:
+    """Run unittest (or pytest if requested/available) under stdlib `trace.Trace`."""
     root_res = root.resolve()
     src_abs = (root_res / src_dir).resolve()
     if not src_abs.exists():
         raise FileNotFoundError(f"Source directory not found: {src_abs}")
 
     helper_code = (
-        "import json, os, sys, trace, unittest\n"
-        "root = sys.argv[1]\n"
-        "test_dir = sys.argv[2]\n"
+        "import importlib.util, json, os, sys, trace, unittest\n"
+        "root, test_dir, runner_mode = sys.argv[1], sys.argv[2], sys.argv[3]\n"
         "sys.path.insert(0, root)\n"
+        "src_sub = os.path.join(root, 'src')\n"
+        "if os.path.isdir(src_sub) and src_sub not in sys.path:\n"
+        "    sys.path.insert(1, src_sub)\n"
         "tracer = trace.Trace(count=True, trace=False)\n"
-        "def _run():\n"
+        "used_runner = 'unittest'\n"
+        "def _run_unittest():\n"
         "    loader = unittest.TestLoader()\n"
         "    suite = loader.discover(start_dir=test_dir, top_level_dir=root)\n"
-        "    runner = unittest.TextTestRunner(stream=sys.stderr, verbosity=0)\n"
-        "    return runner.run(suite)\n"
-        "res = tracer.runfunc(_run)\n"
+        "    r = unittest.TextTestRunner(stream=sys.stderr, verbosity=0)\n"
+        "    res = r.run(suite)\n"
+        "    return {'tests_run': res.testsRun, 'failures': len(res.failures), 'errors': len(res.errors), 'was_successful': res.wasSuccessful()}\n"
+        "def _run_pytest():\n"
+        "    import pytest\n"
+        "    rc = pytest.main(['-q', test_dir])\n"
+        "    return {'tests_run': -1, 'failures': 0 if rc == 0 else 1, 'errors': 0, 'was_successful': rc == 0}\n"
+        "if runner_mode == 'pytest':\n"
+        "    used_runner = 'pytest'\n"
+        "    meta = tracer.runfunc(_run_pytest)\n"
+        "else:\n"
+        "    meta = tracer.runfunc(_run_unittest)\n"
+        "    if runner_mode == 'auto' and meta['tests_run'] == 0 and importlib.util.find_spec('pytest') is not None:\n"
+        "        used_runner = 'pytest'\n"
+        "        meta = tracer.runfunc(_run_pytest)\n"
         "counts = tracer.results().counts\n"
         "by_file = {}\n"
         "for (fname, lineno), cnt in counts.items():\n"
         "    if cnt > 0:\n"
         "        norm = os.path.normcase(os.path.abspath(fname))\n"
         "        by_file.setdefault(norm, set()).add(int(lineno))\n"
-        "out = {\n"
-        "    'tests_run': res.testsRun,\n"
-        "    'failures': len(res.failures),\n"
-        "    'errors': len(res.errors),\n"
-        "    'was_successful': res.wasSuccessful(),\n"
-        "    'executed': {k: sorted(v) for k, v in by_file.items()},\n"
-        "}\n"
+        "meta['runner'] = used_runner\n"
+        "meta['executed'] = {k: sorted(v) for k, v in by_file.items()}\n"
         "print('__COV_JSON_START__')\n"
-        "print(json.dumps(out))\n"
+        "print(json.dumps(meta))\n"
     )
 
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     proc = subprocess.run(
-        [sys.executable, "-c", helper_code, str(root_res), test_dir],
+        [sys.executable, "-c", helper_code, str(root_res), test_dir, runner],
         cwd=str(root_res),
         env=env,
         capture_output=True,
@@ -363,6 +449,7 @@ def collect_stdlib_coverage(root: Path, src_dir: str, test_dir: str) -> Tuple[Fi
         data[rel_posix] = FileCoverage(covered_lines=hit_lines, missed_lines=missed_lines)
 
     meta = {
+        "runner": payload["runner"],
         "tests_run": payload["tests_run"],
         "failures": payload["failures"],
         "errors": payload["errors"],
@@ -386,14 +473,81 @@ def _cyclomatic_complexity(fn_node: ast.AST) -> int:
     return complexity
 
 
-def _format_signature(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_name: Optional[str]) -> str:
-    args = [a.arg for a in fn.args.args]
+def _format_signature(fn: ast.FunctionDef | ast.AsyncFunctionDef, qual_prefix: Optional[str]) -> str:
+    """Format full Python signature including posonly (`/`), `*args`, kwonly (`*`), and `**kwargs`."""
+    parts: List[str] = []
+    posonly = getattr(fn.args, "posonlyargs", [])
+    if posonly:
+        parts.extend(a.arg for a in posonly)
+        parts.append("/")
+    parts.extend(a.arg for a in fn.args.args)
     if fn.args.vararg:
-        args.append(f"*{fn.args.vararg.arg}")
+        parts.append(f"*{fn.args.vararg.arg}")
+    elif fn.args.kwonlyargs:
+        parts.append("*")
+    parts.extend(a.arg for a in fn.args.kwonlyargs)
     if fn.args.kwarg:
-        args.append(f"**{fn.args.kwarg.arg}")
-    prefix = f"{cls_name}." if cls_name else ""
-    return f"{prefix}{fn.name}({', '.join(args)})"
+        parts.append(f"**{fn.args.kwarg.arg}")
+    prefix = f"{qual_prefix}." if qual_prefix else ""
+    return f"{prefix}{fn.name}({', '.join(parts)})"
+
+
+def _build_gap_focused_snippet(
+    source_lines: List[str],
+    start: int,
+    end: int,
+    focus_lines: Sequence[int],
+    max_lines: int = 45,
+    context_radius: int = 4,
+) -> str:
+    """Emit full function if short, or signature + merged ±context windows around uncovered/branch lines."""
+    total_len = end - start + 1
+    if total_len <= max_lines or not focus_lines:
+        excerpt_end = min(end, start + max_lines - 1)
+        out = [
+            f"{ln:>4}: {source_lines[ln - 1]}"
+            for ln in range(start, excerpt_end + 1)
+            if 1 <= ln <= len(source_lines)
+        ]
+        if excerpt_end < end:
+            out.append(f"... ({end - excerpt_end} more lines)")
+        return "\n".join(out)
+
+    # Always include the function signature header (up to 3 lines) + merged windows around focus lines
+    windows: List[Tuple[int, int]] = [(start, min(end, start + 2))]
+    for ln in sorted(set(focus_lines)):
+        w_start = max(start, ln - context_radius)
+        w_end = min(end, ln + context_radius)
+        windows.append((w_start, w_end))
+
+    windows.sort()
+    merged: List[Tuple[int, int]] = []
+    for w_s, w_e in windows:
+        if not merged or w_s > merged[-1][1] + 1:
+            merged.append((w_s, w_e))
+        else:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], w_e))
+
+    out_lines: List[str] = []
+    budget = max_lines
+    prev_end: Optional[int] = None
+    for w_s, w_e in merged:
+        if budget <= 0:
+            out_lines.append("... (additional gap windows truncated)")
+            break
+        if prev_end is not None and w_s > prev_end + 1:
+            out_lines.append(f"  ... ({w_s - prev_end - 1} covered lines omitted)")
+        for ln in range(w_s, w_e + 1):
+            if budget <= 0:
+                out_lines.append("... (window truncated)")
+                break
+            if 1 <= ln <= len(source_lines):
+                marker = "!" if ln in focus_lines else " "
+                out_lines.append(f"{ln:>4}{marker}: {source_lines[ln - 1]}")
+                budget -= 1
+        prev_end = w_e
+
+    return "\n".join(out_lines)
 
 
 def _extract_python_gaps(
@@ -404,11 +558,13 @@ def _extract_python_gaps(
     source_lines = abs_file.read_text(encoding="utf-8").splitlines()
     tree = ast.parse("\n".join(source_lines), filename=str(abs_file))
     gaps: List[Dict[str, Any]] = []
+    claimed_lines: Set[int] = set()
 
-    def inspect_fn(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_name: Optional[str]) -> None:
+    def inspect_fn(fn: ast.FunctionDef | ast.AsyncFunctionDef, qual_prefix: Optional[str]) -> None:
         start = fn.lineno
         end = getattr(fn, "end_lineno", start)
         fn_range = set(range(start, end + 1))
+        claimed_lines.update(fn_range)
         fn_missed = sorted(fc.missed_lines & fn_range)
         fn_partial = sorted(fc.partial_branch_lines & fn_range)
         if not fn_missed and not fn_partial:
@@ -416,22 +572,13 @@ def _extract_python_gaps(
         fn_cov = sorted(fc.covered_lines & fn_range)
         fn_total = len(fn_cov) + len(fn_missed)
         complexity = _cyclomatic_complexity(fn)
-        # Partial branches get 2x weight because they hide bugs behind 100% line coverage
         priority = (len(fn_missed) + len(fn_partial) * 2) * complexity
-
-        excerpt_end = min(end, start + 44)
-        snippet = "\n".join(
-            f"{ln:>4}: {source_lines[ln - 1]}"
-            for ln in range(start, excerpt_end + 1)
-            if 1 <= ln <= len(source_lines)
-        )
-        if excerpt_end < end:
-            snippet += f"\n... ({end - excerpt_end} more lines)"
+        focus = sorted(set(fn_missed) | set(fn_partial))
 
         gaps.append(
             {
                 "file": rel_file,
-                "function": _format_signature(fn, cls_name),
+                "function": _format_signature(fn, qual_prefix),
                 "start_line": start,
                 "end_line": end,
                 "covered_lines": len(fn_cov),
@@ -442,17 +589,43 @@ def _extract_python_gaps(
                 "priority_score": priority,
                 "missing_line_ranges": _collapse_ranges(fn_missed),
                 "missing_lines": fn_missed,
-                "snippet": snippet,
+                "snippet": _build_gap_focused_snippet(source_lines, start, end, focus),
             }
         )
 
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            inspect_fn(node, None)
-        elif isinstance(node, ast.ClassDef):
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    inspect_fn(item, node.name)
+    def walk_scope(stmts: Sequence[ast.stmt], qual_prefix: Optional[str]) -> None:
+        for node in stmts:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                inspect_fn(node, qual_prefix)
+            elif isinstance(node, ast.ClassDef):
+                nested_prefix = f"{qual_prefix}.{node.name}" if qual_prefix else node.name
+                walk_scope(node.body, nested_prefix)
+
+    walk_scope(tree.body, None)
+
+    # Preserve uncovered or partial-branch module-level lines not inside any function/method
+    orphan_missed = sorted(fc.missed_lines - claimed_lines)
+    orphan_partial = sorted(fc.partial_branch_lines - claimed_lines)
+    if orphan_missed or orphan_partial:
+        orphan_focus = sorted(set(orphan_missed) | set(orphan_partial))
+        s_ln, e_ln = min(orphan_focus), max(orphan_focus)
+        gaps.append(
+            {
+                "file": rel_file,
+                "function": "<module-level>",
+                "start_line": s_ln,
+                "end_line": e_ln,
+                "covered_lines": len(fc.covered_lines - claimed_lines),
+                "uncovered_lines": len(orphan_missed),
+                "partial_branch_lines": orphan_partial,
+                "line_coverage_pct": 0.0,
+                "cyclomatic_complexity": 1,
+                "priority_score": len(orphan_missed) + len(orphan_partial) * 2,
+                "missing_line_ranges": _collapse_ranges(orphan_missed),
+                "missing_lines": orphan_missed,
+                "snippet": _build_gap_focused_snippet(source_lines, max(1, s_ln - 2), min(len(source_lines), e_ln + 2), orphan_focus),
+            }
+        )
 
     return len(source_lines), gaps
 
@@ -516,6 +689,16 @@ def analyze_gaps(
                 continue
 
         gap_lines = sorted(fc.missed_lines | fc.partial_branch_lines)
+        snippet_text = ""
+        if abs_file.exists():
+            try:
+                src_lines = abs_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                snippet_text = _build_gap_focused_snippet(
+                    src_lines, max(1, min(gap_lines) - 2), min(len(src_lines), max(gap_lines) + 2), gap_lines
+                )
+            except OSError:
+                snippet_text = ""
+
         targets.append(
             {
                 "file": rel_file,
@@ -530,7 +713,7 @@ def analyze_gaps(
                 "priority_score": m_cnt + len(fc.partial_branch_lines) * 2,
                 "missing_line_ranges": _collapse_ranges(sorted(fc.missed_lines)),
                 "missing_lines": sorted(fc.missed_lines),
-                "snippet": "",
+                "snippet": snippet_text,
             }
         )
 
@@ -593,7 +776,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--collect",
         action="store_true",
-        help="Collect Python coverage directly via stdlib `trace` + `unittest` (zero dependencies).",
+        help="Collect Python coverage directly via stdlib `trace` (zero dependencies).",
+    )
+    parser.add_argument(
+        "--runner",
+        choices=["auto", "unittest", "pytest"],
+        default="auto",
+        help="Test runner for --collect mode (default: auto, falls back to pytest if installed and unittest finds 0).",
     )
     parser.add_argument("--root", type=Path, default=Path("."), help="Repository root directory.")
     parser.add_argument("--src", default="src", help="Relative source directory for --collect mode.")
@@ -604,7 +793,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         run_meta: Optional[Dict[str, Any]] = None
         if args.collect:
-            cov_map, run_meta = collect_stdlib_coverage(args.root, args.src, args.test_dir)
+            cov_map, run_meta = collect_stdlib_coverage(args.root, args.src, args.test_dir, runner=args.runner)
             fmt = "stdlib-trace"
         else:
             if not args.report:

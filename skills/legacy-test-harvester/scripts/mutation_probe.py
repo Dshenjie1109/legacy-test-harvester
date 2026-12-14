@@ -2,15 +2,21 @@
 """Lightweight, zero-dependency Python AST mutation testing probe.
 
 Key engineering properties:
-  - Single-source-of-truth AST matcher: discovery and single-site mutation share
-    one traversal generator (`_iter_mutation_specs`), making index drift impossible.
+  - Single-source-of-truth AST matcher (`_iter_mutation_specs`): discovery and
+    single-site mutation share one traversal generator, making index drift impossible.
   - Rich mutation operators: chained relational flips (`<`, `<=`, `>`, `>=`, `==`,
     `!=`, `in`, `not in`, `is`, `is not`), boolean flips (`and`/`or`), arithmetic
-    flips (`+`/`-`, `*`/`/`), integer comparison threshold offsets (`n -> n + 1`),
-    condition negation (`if cond -> if not (cond)`), and non-None return nulling.
-  - Parallel isolated execution: copies repo once per worker into separate
-    `TemporaryDirectory` sandboxes (`PYTHONDONTWRITEBYTECODE=1`) and runs mutants
-    concurrently via `ThreadPoolExecutor`. The real repository is NEVER modified.
+    flips (`+`/`-`, `*`/`/`), comparison threshold offsets on BOTH left & right
+    operands (`n + 1`, `n - 1`, plus float threshold nudges like `100.0 -> 101.0`
+    and `0.30 -> 0.31`), condition negation, and non-None return nulling.
+  - Editable-install safe: prepends sandbox root (and `sandbox/src` if present)
+    to `PYTHONPATH` so `pip install -e .` / Poetry / uv projects import mutated
+    sandbox files rather than unmutated original workspace packages.
+  - Windows-safe command parsing (`_split_command`): preserves backslash paths
+    while stripping paired outer quotes (`-k "test_a"` -> `['-k', 'test_a']`).
+  - Parallel isolated execution: creates `W` symlink-safe sandboxes, reuses
+    Worker 0's sandbox for baseline verification (avoiding an extra full copy),
+    and runs mutants concurrently via `ThreadPoolExecutor`.
 """
 
 from __future__ import annotations
@@ -77,6 +83,28 @@ class MutantSite:
     operator: str
     original: str
     mutated: str
+
+
+def _split_command(test_cmd: str) -> List[str]:
+    """Split a shell command string safely across POSIX and Windows.
+
+    On Windows, `shlex.split(..., posix=False)` preserves backslashes in paths
+    like `C:\\Python\\python.exe` but leaves literal outer quotes around
+    arguments such as `-k "test_a"`. Stripping matched outer quotes fixes both.
+    """
+    is_win = os.name == "nt"
+    parts = shlex.split(test_cmd, posix=(not is_win))
+    if is_win:
+        cleaned: List[str] = []
+        for tok in parts:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+                cleaned.append(tok[1:-1])
+            else:
+                cleaned.append(tok)
+        parts = cleaned
+    if parts and parts[0].lower() in {"python", "python3"}:
+        parts[0] = sys.executable
+    return parts
 
 
 def _parse_line_filters(raw_filters: Optional[List[str]]) -> Dict[str, Set[int]]:
@@ -151,19 +179,27 @@ def _is_main_guard(node: ast.If) -> bool:
     )
 
 
+def _numeric_nudges(val: Any) -> List[Any]:
+    """Return boundary offset mutations for int/float comparison thresholds (excluding bool/0)."""
+    if type(val) is int:
+        if val == 0:
+            return []
+        return [val + 1, val - 1]
+    if type(val) is float:
+        if val == 0.0:
+            return []
+        step = 0.01 if abs(val) < 1.0 else 1.0
+        return [round(val + step, 6), round(val - step, 6)]
+    return []
+
+
 def _iter_mutation_specs(
     tree: ast.AST,
 ) -> Iterator[Tuple[int, str, str, str, Callable[[], None]]]:
-    """Single-source-of-truth AST mutation specification generator.
-
-    Yields `(lineno, operator_name, original_snippet, mutated_snippet, apply_fn)`
-    in deterministic pre-order traversal (`ast.walk` order on a freshly parsed tree).
-    Calling `apply_fn()` mutates `tree` in place for that single site.
-    """
+    """Single-source-of-truth AST mutation specification generator."""
     for node in ast.walk(tree):
         # 1. Relational / membership / identity comparisons (including chained comparisons!)
         if isinstance(node, ast.Compare):
-            # Skip `if __name__ == "__main__"` comparisons
             if isinstance(node.left, ast.Name) and node.left.id == "__name__":
                 continue
             for idx, op in enumerate(node.ops):
@@ -179,18 +215,31 @@ def _iter_mutation_specs(
 
                     yield (node.lineno, "relational_flip", orig, mut_str, _apply_cmp)
 
-            # 1b. Integer boundary threshold offset inside comparisons (e.g., `days > 7` -> `days > 8`)
-            for idx, comp in enumerate(node.comparators):
-                if isinstance(comp, ast.Constant) and type(comp.value) is int and comp.value not in (0, 1):
+            # 1b. Numeric boundary threshold offsets on BOTH `node.left` and `node.comparators`
+            if isinstance(node.left, ast.Constant):
+                for new_val in _numeric_nudges(node.left.value):
                     orig = _safe_unparse(node)
                     preview = copy.deepcopy(node)
-                    preview.comparators[idx] = ast.Constant(value=comp.value + 1)
+                    preview.left = ast.Constant(value=new_val)
                     mut_str = _safe_unparse(preview)
 
-                    def _apply_const(n: ast.Compare = node, i: int = idx, val: int = comp.value + 1) -> None:
-                        n.comparators[i] = ast.Constant(value=val)
+                    def _apply_left_const(n: ast.Compare = node, val: Any = new_val) -> None:
+                        n.left = ast.Constant(value=val)
 
-                    yield (node.lineno, "const_boundary", orig, mut_str, _apply_const)
+                    yield (node.lineno, "const_boundary", orig, mut_str, _apply_left_const)
+
+            for idx, comp in enumerate(node.comparators):
+                if isinstance(comp, ast.Constant):
+                    for new_val in _numeric_nudges(comp.value):
+                        orig = _safe_unparse(node)
+                        preview = copy.deepcopy(node)
+                        preview.comparators[idx] = ast.Constant(value=new_val)
+                        mut_str = _safe_unparse(preview)
+
+                        def _apply_const(n: ast.Compare = node, i: int = idx, val: Any = new_val) -> None:
+                            n.comparators[i] = ast.Constant(value=val)
+
+                        yield (node.lineno, "const_boundary", orig, mut_str, _apply_const)
 
         # 2. Boolean operator flip (`and` <-> `or`)
         elif isinstance(node, ast.BoolOp) and type(node.op) in BOOLOP_SWAPS:
@@ -266,9 +315,30 @@ def _apply_single_mutation(source_code: str, target_site_id: int) -> str:
     return ast.unparse(tree) + "\n"
 
 
-def _run_test_cmd(cmd_parts: Sequence[str], cwd: Path, timeout_s: int) -> Tuple[str, int]:
+def _build_sandbox_env(work_root: Path, extra_pythonpaths: Sequence[str] = ()) -> Dict[str, str]:
+    """Prepend sandbox paths to PYTHONPATH so editable installs import mutated sandbox code."""
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    prepend: List[str] = [str(work_root)]
+    src_dir = work_root / "src"
+    if src_dir.is_dir():
+        prepend.append(str(src_dir))
+    for rel in extra_pythonpaths:
+        cand = (work_root / rel).resolve()
+        if cand.exists():
+            prepend.append(str(cand))
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(prepend + ([existing] if existing else []))
+    return env
+
+
+def _run_test_cmd(
+    cmd_parts: Sequence[str],
+    cwd: Path,
+    timeout_s: int,
+    extra_pythonpaths: Sequence[str] = (),
+) -> Tuple[str, int]:
+    env = _build_sandbox_env(cwd, extra_pythonpaths)
     try:
         proc = subprocess.run(
             list(cmd_parts),
@@ -291,45 +361,68 @@ def _evenly_sample(sites: List[MutantSite], limit: int) -> List[MutantSite]:
     return [sites[int(i * step)] for i in range(limit)]
 
 
-def _evaluate_chunk_in_sandbox(
+def _copy_sandbox(root_res: Path, dst_root: Path) -> None:
+    shutil.copytree(
+        root_res,
+        dst_root,
+        ignore=IGNORE_PATTERNS,
+        symlinks=True,
+        ignore_dangling_symlinks=True,
+    )
+
+
+def _evaluate_chunk_in_existing_sandbox(
+    work_root: Path,
+    chunk: List[MutantSite],
+    originals: Dict[str, str],
+    cmd_parts: Sequence[str],
+    timeout_s: int,
+    extra_pythonpaths: Sequence[str],
+) -> Tuple[int, int, List[Dict[str, Any]]]:
+    killed = 0
+    timed_out = 0
+    survived: List[Dict[str, Any]] = []
+    for site in chunk:
+        target_path = work_root / site.rel_file
+        orig_code = originals[site.rel_file]
+        try:
+            mutated_code = _apply_single_mutation(orig_code, site.site_id)
+            target_path.write_text(mutated_code, encoding="utf-8")
+            status, _ = _run_test_cmd(cmd_parts, work_root, timeout_s, extra_pythonpaths)
+            if status == "FAIL":
+                killed += 1
+            elif status == "TIMEOUT":
+                killed += 1
+                timed_out += 1
+            else:
+                survived.append(
+                    {
+                        "file": site.rel_file,
+                        "line": site.lineno,
+                        "operator": site.operator,
+                        "original": site.original,
+                        "mutated": site.mutated,
+                    }
+                )
+        finally:
+            target_path.write_text(orig_code, encoding="utf-8")
+    return killed, timed_out, survived
+
+
+def _evaluate_chunk_with_new_sandbox(
     root_res: Path,
     chunk: List[MutantSite],
     originals: Dict[str, str],
     cmd_parts: Sequence[str],
     timeout_s: int,
+    extra_pythonpaths: Sequence[str],
 ) -> Tuple[int, int, List[Dict[str, Any]]]:
-    """Copy repo ONCE for this worker chunk and evaluate assigned mutants sequentially."""
-    killed = 0
-    timed_out = 0
-    survived: List[Dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="lth_worker_") as tmp_dir:
         work_root = Path(tmp_dir) / "repo"
-        shutil.copytree(root_res, work_root, ignore=IGNORE_PATTERNS)
-        for site in chunk:
-            target_path = work_root / site.rel_file
-            orig_code = originals[site.rel_file]
-            try:
-                mutated_code = _apply_single_mutation(orig_code, site.site_id)
-                target_path.write_text(mutated_code, encoding="utf-8")
-                status, _ = _run_test_cmd(cmd_parts, work_root, timeout_s)
-                if status == "FAIL":
-                    killed += 1
-                elif status == "TIMEOUT":
-                    killed += 1
-                    timed_out += 1
-                else:
-                    survived.append(
-                        {
-                            "file": site.rel_file,
-                            "line": site.lineno,
-                            "operator": site.operator,
-                            "original": site.original,
-                            "mutated": site.mutated,
-                        }
-                    )
-            finally:
-                target_path.write_text(orig_code, encoding="utf-8")
-    return killed, timed_out, survived
+        _copy_sandbox(root_res, work_root)
+        return _evaluate_chunk_in_existing_sandbox(
+            work_root, chunk, originals, cmd_parts, timeout_s, extra_pythonpaths
+        )
 
 
 def run_mutation_probe(
@@ -338,32 +431,18 @@ def run_mutation_probe(
     test_cmd: str,
     line_filters: Optional[List[str]] = None,
     function_filters: Optional[List[str]] = None,
+    extra_pythonpaths: Sequence[str] = (),
     max_mutants: int = 30,
     timeout_s: int = 15,
     min_score: float = 0.0,
     workers: int = 0,
 ) -> Dict[str, Any]:
     root_res = root.resolve()
-    cmd_parts = shlex.split(test_cmd, posix=(os.name != "nt"))
-    if cmd_parts and cmd_parts[0].lower() in {"python", "python3"}:
-        cmd_parts[0] = sys.executable
-
+    cmd_parts = _split_command(test_cmd)
     parsed_line_filters = _parse_line_filters(line_filters)
     parsed_fn_filters = _parse_function_filters(function_filters)
 
-    # 1. Verify baseline test suite passes in a clean isolated copy
-    with tempfile.TemporaryDirectory(prefix="lth_base_") as base_tmp:
-        base_root = Path(base_tmp) / "repo"
-        shutil.copytree(root_res, base_root, ignore=IGNORE_PATTERNS)
-        base_status, base_rc = _run_test_cmd(cmd_parts, base_root, timeout_s * 2)
-        if base_status != "PASS":
-            return {
-                "ok": False,
-                "error": f"Baseline test command failed in isolated copy (status={base_status}, rc={base_rc}).",
-                "test_cmd": test_cmd,
-            }
-
-    # 2. Discover candidate mutation sites from original files (read-only)
+    # 1. Discover candidate mutation sites from original files (read-only)
     all_sites: List[MutantSite] = []
     originals: Dict[str, str] = {}
     for rel in source_files:
@@ -388,30 +467,63 @@ def run_mutation_probe(
         workers = min(4, os.cpu_count() or 1)
     effective_workers = max(1, min(workers, len(selected))) if selected else 1
 
-    # 3. Partition selected mutants round-robin across worker sandboxes
-    chunks: List[List[MutantSite]] = [[] for _ in range(effective_workers)]
-    for idx, site in enumerate(selected):
-        chunks[idx % effective_workers].append(site)
+    # 2. Create Worker 0 sandbox ONCE and reuse it for BOTH baseline check and Chunk 0
+    with tempfile.TemporaryDirectory(prefix="lth_primary_") as primary_tmp:
+        primary_root = Path(primary_tmp) / "repo"
+        _copy_sandbox(root_res, primary_root)
 
-    killed = 0
-    timed_out = 0
-    survived: List[Dict[str, Any]] = []
+        base_status, base_rc = _run_test_cmd(cmd_parts, primary_root, timeout_s * 2, extra_pythonpaths)
+        if base_status != "PASS":
+            return {
+                "ok": False,
+                "error": f"Baseline test command failed in isolated copy (status={base_status}, rc={base_rc}).",
+                "test_cmd": test_cmd,
+            }
 
-    if effective_workers == 1:
-        k, t, s = _evaluate_chunk_in_sandbox(root_res, chunks[0] if chunks else [], originals, cmd_parts, timeout_s)
-        killed, timed_out, survived = k, t, s
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as pool:
-            futures = [
-                pool.submit(_evaluate_chunk_in_sandbox, root_res, chunk, originals, cmd_parts, timeout_s)
-                for chunk in chunks
-                if chunk
-            ]
-            for fut in concurrent.futures.as_completed(futures):
-                k, t, s = fut.result()
-                killed += k
-                timed_out += t
-                survived.extend(s)
+        chunks: List[List[MutantSite]] = [[] for _ in range(effective_workers)]
+        for idx, site in enumerate(selected):
+            chunks[idx % effective_workers].append(site)
+
+        killed = 0
+        timed_out = 0
+        survived: List[Dict[str, Any]] = []
+
+        if effective_workers == 1:
+            k, t, s = _evaluate_chunk_in_existing_sandbox(
+                primary_root, chunks[0] if chunks else [], originals, cmd_parts, timeout_s, extra_pythonpaths
+            )
+            killed, timed_out, survived = k, t, s
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as pool:
+                futures = [
+                    pool.submit(
+                        _evaluate_chunk_in_existing_sandbox,
+                        primary_root,
+                        chunks[0],
+                        originals,
+                        cmd_parts,
+                        timeout_s,
+                        extra_pythonpaths,
+                    )
+                ]
+                for chunk in chunks[1:]:
+                    if chunk:
+                        futures.append(
+                            pool.submit(
+                                _evaluate_chunk_with_new_sandbox,
+                                root_res,
+                                chunk,
+                                originals,
+                                cmd_parts,
+                                timeout_s,
+                                extra_pythonpaths,
+                            )
+                        )
+                for fut in concurrent.futures.as_completed(futures):
+                    k, t, s = fut.result()
+                    killed += k
+                    timed_out += t
+                    survived.extend(s)
 
     survived.sort(key=lambda m: (m["file"], m["line"], m["operator"]))
     tested_count = len(selected)
@@ -454,6 +566,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Optional function filters like `src/pricing.py:calculate_discount_rate,Order.refund`.",
     )
     parser.add_argument(
+        "--pythonpath",
+        nargs="*",
+        default=[],
+        help="Additional relative paths inside --root to prepend to PYTHONPATH in the sandbox.",
+    )
+    parser.add_argument(
         "--test-cmd",
         default="python -m unittest discover -s tests",
         help="Command to execute the test suite.",
@@ -476,6 +594,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             test_cmd=args.test_cmd,
             line_filters=args.lines,
             function_filters=args.functions,
+            extra_pythonpaths=args.pythonpath,
             max_mutants=args.max_mutants,
             timeout_s=args.timeout,
             min_score=args.min_score,

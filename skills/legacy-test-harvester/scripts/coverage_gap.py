@@ -99,14 +99,15 @@ def _normalize_path(raw: str, root: Optional[Path]) -> str:
 
 def _resolve_cobertura_filename(filename: str, sources: Sequence[str], root: Optional[Path]) -> str:
     """Resolve Cobertura `filename` using `<sources><source>` entries when present."""
+    fname_posix = filename.replace("\\", "/")
     if root is None:
         if sources:
             first_src = sources[0].replace("\\", "/").rstrip("/")
-            if first_src and not filename.replace("\\", "/").startswith(first_src + "/"):
+            if first_src and not fname_posix.startswith(first_src + "/"):
                 base_name = Path(first_src).name
-                if base_name and not filename.replace("\\", "/").startswith(base_name + "/"):
-                    return f"{base_name}/{filename.replace('\\', '/')}"
-        return filename.replace("\\", "/")
+                if base_name and not fname_posix.startswith(base_name + "/"):
+                    return f"{base_name}/{fname_posix}"
+        return fname_posix
 
     root_res = root.resolve()
     direct = root_res / filename
@@ -137,7 +138,7 @@ def _resolve_cobertura_filename(filename: str, sources: Sequence[str], root: Opt
     for src in sources:
         src_clean = src.strip().replace("\\", "/").rstrip("/")
         if src_clean and not Path(src_clean).is_absolute():
-            joined = f"{src_clean}/{filename.replace('\\', '/')}"
+            joined = f"{src_clean}/{fname_posix}"
             return _normalize_path(joined, root)
 
     return _normalize_path(filename, root)
